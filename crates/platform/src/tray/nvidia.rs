@@ -68,7 +68,7 @@ unsafe fn read_buttons(ui: &IUIAutomation, w: HWND, map: &mut HashMap<String, Bu
     let mut more = None;
     for n in 0..tree.Length()? {
         let Ok(el) = tree.GetElement(n) else { continue };
-        if el.CurrentClassName().unwrap_or_default().to_string() != "SystemTray.NormalButton" {
+        if el.CurrentClassName().unwrap_or_default() != "SystemTray.NormalButton" {
             continue;
         }
         let name = el.CurrentName().unwrap_or_default().to_string();
