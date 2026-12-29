@@ -1,0 +1,145 @@
+name: Publish Smooth builds
+on:
+  schedule:
+    - cron: '37 9 * * *'
+  workflow_dispatch:
+    inputs:
+      ci_run:
+        description: Optional successful main push CI run to publish without rebuilding
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+concurrency: smooth-fork-release
+
+jobs:
+  plan:
+    if: github.repository == 'jayjayrich17/smooth' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      rev: ${{ steps.plan.outputs.rev }}
+      run: ${{ steps.plan.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN: ${{ inputs.ci_run }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/fursonek/smooth/releases/latest --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Already published $tag" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          rev=$GITHUB_SHA
+          if [[ -n "$CI_RUN" ]]; then
+            [[ "$CI_RUN" =~ ^[0-9]+$ ]]
+            rev=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN" --jq '
+              select(.conclusion == "success" and .event == "push" and .head_branch == "main"
+                and .path == ".github/workflows/ci.yml" and .head_repository.full_name == "jayjayrich17/smooth") | .head_sha')
+            [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+            git merge-base --is-ancestor "$rev" HEAD
+            git diff --exit-code "$rev" HEAD -- . ':(exclude).github/workflows' ':(exclude)FORK.md'
+          fi
+          git fetch --no-tags https://github.com/fursonek/smooth.git "refs/tags/$tag"
+          if ! git merge-base --is-ancestor FETCH_HEAD "$rev"; then
+            echo "Waiting for sync of $tag" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git show "$rev:Cargo.toml" | grep -Fx "version = \"${tag#v}\""
+          git grep -q 'nvidia::snapshot' "$rev" -- crates/platform/src/tray.rs
+          git grep -q 'tray::activate_nvidia' "$rev" -- crates/shell/src/acts.rs
+          git grep -q 'REPO: &str = "jayjayrich17/smooth"' "$rev" -- crates/core/src/release.rs
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+          echo "run=$CI_RUN" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.tag != '' && needs.plan.outputs.run == ''
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, arch: x64 }
+          - { os: windows-11-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p smooth-shell
+      - shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: test "$(target/release/smooth.exe --version | tr -d '\r')" = "Smooth ${TAG#v}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smooth-${{ matrix.arch }}
+          path: target/release/smooth.exe
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, build]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.tag != '' &&
+      (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.plan.outputs.run != ''))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      REV: ${{ needs.plan.outputs.rev }}
+      SOURCE_RUN: ${{ needs.plan.outputs.run || github.run_id }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.SOURCE_RUN }}
+          pattern: smooth-*
+          path: builds
+      - name: Validate both Windows files and publish once
+        run: |
+          set -euo pipefail
+          cp builds/smooth-x64/smooth.exe smooth.exe
+          cp builds/smooth-arm64/smooth.exe smooth-arm64.exe
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+          for name, arch in [('smooth.exe', 0x8664), ('smooth-arm64.exe', 0xaa64)]:
+              data = Path(name).read_bytes()
+              offset = struct.unpack_from('<I', data, 60)[0]
+              assert data[:2] == b'MZ' and data[offset:offset+4] == b'PE\0\0'
+              assert struct.unpack_from('<H', data, offset+4)[0] == arch
+              assert b'jayjayrich17/smooth' in data
+          PY
+          sha256sum smooth.exe smooth-arm64.exe > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          if gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "Existing tag needs review. Nothing overwritten."
+            exit 1
+          fi
+          cat > notes.md <<EOF
+          Smooth ${TAG#v} with NVIDIA Settings, Manage Display Mode and GPU Activity tray support.
+
+          - **smooth.exe** for Windows x64 (Intel and AMD)
+          - **smooth-arm64.exe** for Windows on ARM
+          - **SHA256SUMS.txt** for download verification
+
+          Quit Smooth before replacing your existing executable. Keep the same filename if your startup shortcut points to it.
+
+          [Build run](https://github.com/$GH_REPO/actions/runs/$SOURCE_RUN) · [Upstream release notes](https://github.com/fursonek/smooth/releases/tag/$TAG)
+          EOF
+          gh release create "$TAG" smooth.exe smooth-arm64.exe SHA256SUMS.txt --target "$REV" --title "Smooth ${TAG#v} with NVIDIA tray support" --notes-file notes.md

@@ -10,6 +10,6 @@ Open the tray icon list in Smooth and pin NVIDIA Settings, Manage Display mode a
 
 The workflow tests and builds the merge on Windows with read-only permissions. A separate job pushes the same tested tree without force. Merge conflicts, changes to workflow files, missing NVIDIA integration, test failures and build failures stop the sync. Inspect the failed run, resolve the changes on a branch and review them before merging. Never discard the fork's commits to sync.
 
-Source sync does not install software or publish releases. The in-app updater accepts only releases published by this fork. The inherited release workflow runs when a maintainer pushes a version tag. If GitHub pauses scheduled runs, re-enable the workflow in Actions.
+[Publish Smooth builds](https://github.com/jayjayrich17/smooth/actions/workflows/publish-smooth.yml) checks at 09:37 UTC for the latest stable upstream tag. Once that version has merged, it tests and builds both architectures and publishes [Windows executables and SHA-256 checksums](https://github.com/jayjayrich17/smooth/releases/latest). Existing releases are never overwritten. Development commits stay in Actions. The in-app updater accepts only releases published by this fork. Publishing does not install a build on your PC. If GitHub pauses scheduled runs, re-enable the workflow in Actions.
 
 The original project's documentation and license are in README.md and LICENSE.
