@@ -311,7 +311,22 @@ impl Restart {
 /// icon here are asked again. Those that have one are left alone: they would take it away and add it again.
 fn without_icon(windows: impl IntoIterator<Item = isize>, icons: &[Icon], pid: impl Fn(isize) -> u32) -> Vec<isize> {
     let known: Vec<u32> = icons.iter().map(|i| pid(i.hwnd)).chain([std::process::id()]).collect();
-    windows.into_iter().filter(|w| !known.contains(&pid(*w))).collect()
+    windows
+        .into_iter()
+        .filter(|w| {
+            let p = pid(*w);
+            if !known.contains(&p) {
+                return true;
+            }
+            p != std::process::id() && !icons.iter().any(|i| i.hwnd == *w && i.available()) && nvidia_icon(*w)
+        })
+        .collect()
+}
+
+// NVIDIA hosts multiple independent icons in a single container process.
+fn nvidia_icon(w: isize) -> bool {
+    let class = crate::wins::class(hwnd(w));
+    matches!(class.as_str(), "OptimusIconWindowClass" | "NotificationIconWindowClass") || class.starts_with("ACEIconWindowClass-")
 }
 
 /// How often each window was asked for its icon. Most programs never had one, so there has to be an end to it. What is new
@@ -366,7 +381,28 @@ fn put_progress(all: &mut HashMap<isize, Progress>, window: isize, m: u32, l: is
     was != now
 }
 
+mod nvidia;
+
+impl Host {
+    fn displayed(&self) -> Vec<Icon> {
+        let mut icons = self.icons.clone();
+        for fallback in &self.nv {
+            if let Some(i) = icons.iter_mut().find(|i| i.hwnd == fallback.hwnd) {
+                if !i.hidden {
+                    i.pin_key.clone_from(&fallback.pin_key);
+                    if !i.available() {
+                        *i = fallback.clone();
+                    }
+                }
+            } else if crate::wins::exists(fallback.hwnd) {
+                icons.push(fallback.clone());
+            }
+        }
+        icons
+    }
+}
 struct Host {
+    nv: Vec<Icon>,
     icons: Vec<Icon>,
     badges: Badges,
     progress: HashMap<isize, Progress>,
@@ -686,7 +722,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                         Some(changed) => {
                             ok = LRESULT(1);
                             if changed {
-                                events.push((host.post.clone(), Event::Icons(host.icons.clone())));
+                                events.push((host.post.clone(), Event::Icons(host.displayed())));
                             }
                         }
                         // Explorer knows this icon, so it is a real one that we missed. Its program hears that there is none, and
@@ -694,7 +730,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                         None if r.what == MODIFY && through.0 != 0 => {
                             ok = LRESULT(0);
                             if adopt(&mut host.icons, &r, image) {
-                                events.push((host.post.clone(), Event::Icons(host.icons.clone())));
+                                events.push((host.post.clone(), Event::Icons(host.displayed())));
                             }
                             if host.asked.again(r.hwnd) {
                                 ask.push(r.hwnd);
@@ -717,6 +753,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_TIMER if w.0 == CALL => {
                 let windows = owners();
+                let nv = nvidia::snapshot(&windows);
+                let update = HOST.with_borrow_mut(|host| {
+                    let host = host.as_mut()?;
+                    if host.nv == nv {
+                        return None;
+                    }
+                    host.nv = nv;
+                    let shown = host.displayed();
+                    Some((host.post.clone(), shown))
+                });
+                if let Some((post, icons)) = update {
+                    post(Event::Icons(icons));
+                }
                 let ask = HOST.with_borrow_mut(|host| {
                     let host = host.as_mut()?;
                     host.calls += 1;
@@ -765,7 +814,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                         let more = host.asked.missing(owners(), &host.icons, window_pid);
                         ask.extend(more.into_iter().filter(|w| !ask.contains(w)).collect::<Vec<_>>());
                     }
-                    (n != host.icons.len()).then(|| (host.post.clone(), host.icons.clone()))
+                    (n != host.icons.len()).then(|| (host.post.clone(), host.displayed()))
                 });
                 if let Some((p, i)) = dead {
                     p(Event::Icons(i));
@@ -799,7 +848,7 @@ pub fn start(post: Post<Event>) {
         let Ok(hi) = GetModuleHandleW(None) else { return };
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi.into(), lpszClassName: w!("Shell_TrayWnd"), ..Default::default() };
         RegisterClassW(&wc);
-        HOST.set(Some(Host { icons: vec![], badges: Badges::new(), progress: HashMap::new(), post, restart: Restart::default(), asked: Asked::default(), calls: 0 }));
+        HOST.set(Some(Host { nv: vec![], icons: vec![], badges: Badges::new(), progress: HashMap::new(), post, restart: Restart::default(), asked: Asked::default(), calls: 0 }));
         let Ok(h) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Shell_TrayWnd"), None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None) else { return };
         // Programs look for the notification area inside.
         let _ = CreateWindowExW(Default::default(), w!("Static"), None, WS_CHILD, 0, 0, 0, 0, Some(h), None, Some(hi.into()), None);
@@ -951,7 +1000,18 @@ impl Hover {
 }
 
 /// Tell the icon's owner it was clicked at a point on screen. `place`: where the icon itself is.
+pub fn activate_nvidia(i: &Icon) -> bool {
+    if i.callback != 0 || !i.pin_key.starts_with("nvidia:") {
+        return false;
+    }
+    nvidia::activate(i.pin_key.clone());
+    true
+}
+
 pub fn click(i: &Icon, c: Click, x: i32, y: i32, place: RECT) {
+    if activate_nvidia(i) {
+        return;
+    }
     unsafe {
         if !reachable(i) {
             return;

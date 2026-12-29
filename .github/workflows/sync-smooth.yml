@@ -1,0 +1,95 @@
+name: Sync Smooth upstream
+on:
+  schedule:
+    - cron: '17 8 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/sync-smooth.yml']
+
+permissions:
+  contents: read
+concurrency:
+  group: smooth-upstream
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository == 'jayjayrich17/smooth' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      upstream: ${{ steps.plan.outputs.upstream }}
+      merge: ${{ steps.plan.outputs.merge }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        run: |
+          git fetch --no-tags https://github.com/fursonek/smooth.git refs/heads/main
+          echo "upstream=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo 'Already up to date.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "merge=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    needs: check
+    if: needs.check.outputs.merge == 'true' || github.event_name != 'schedule'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    outputs:
+      tree: ${{ steps.candidate.outputs.tree }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: candidate
+        shell: bash
+        env:
+          REV: ${{ needs.check.outputs.upstream }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch --no-tags https://github.com/fursonek/smooth.git "$REV"
+          git merge --no-ff --no-commit "$REV"
+          git diff --cached --exit-code -- .github/workflows
+          git grep -q 'nvidia::snapshot' -- crates/platform/src/tray.rs
+          git grep -q 'tray::activate_nvidia' -- crates/shell/src/acts.rs
+          git grep -q 'OptimusIconWindowClass' -- crates/platform/src/tray/nvidia.rs
+          git grep -q 'REPO: &str = "jayjayrich17/smooth"' -- crates/core/src/release.rs
+          echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
+      - run: cargo test --locked -p smooth-platform --lib tray::
+      - run: cargo test --locked -p smooth-core --lib release::
+      - run: cargo build --release --locked -p smooth-shell
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smooth-nvidia-x64
+          path: target/release/smooth.exe
+          if-no-files-found: error
+
+  publish:
+    needs: [check, test]
+    if: needs.check.outputs.merge == 'true'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Merge only the tested tree without overwriting newer commits
+        env:
+          REV: ${{ needs.check.outputs.upstream }}
+          TREE: ${{ needs.test.outputs.tree }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch --no-tags https://github.com/fursonek/smooth.git "$REV"
+          git merge --no-ff -m "Merge fursonek/smooth at $REV" "$REV"
+          git diff --exit-code "$GITHUB_SHA" HEAD -- .github/workflows
+          test "$(git rev-parse HEAD^{tree})" = "$TREE"
+          git push origin HEAD:refs/heads/main
