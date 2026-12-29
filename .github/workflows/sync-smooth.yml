@@ -62,8 +62,8 @@ jobs:
           git grep -q 'OptimusIconWindowClass' -- crates/platform/src/tray/nvidia.rs
           git grep -q 'REPO: &str = "jayjayrich17/smooth"' -- crates/core/src/release.rs
           echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
-      - run: cargo test --locked -p smooth-platform --lib tray::
-      - run: cargo test --locked -p smooth-core --lib release::
+      - run: 'cargo test --locked -p smooth-platform --lib tray::'
+      - run: 'cargo test --locked -p smooth-core --lib release::'
       - run: cargo build --release --locked -p smooth-shell
       - uses: actions/upload-artifact@v4
         with:
